@@ -16,6 +16,7 @@ The fail-fast rules it lives by:
 """
 
 import ctypes
+from ctypes import wintypes
 import json
 import math
 import os
@@ -48,7 +49,7 @@ LOG_FILE = os.path.join(DATA_DIR, 'ip_log.txt')
 CURRENT_FILE = os.path.join(DATA_DIR, 'current_ip.txt')
 STATUS_FILE = os.path.join(DATA_DIR, 'status.txt')
 
-APP_VERSION = '1.2.1'
+APP_VERSION = '1.3.0'
 
 CONTROL_HOST, CONTROL_PORT = '127.0.0.1', 9051
 SOCKS_HOST, SOCKS_PORT = '127.0.0.1', 9050
@@ -93,6 +94,7 @@ CURRENT_COUNTRY = None
 DEFAULT_COUNTRY = None
 TOR_STOPPED_FOR_DISABLE = False
 MODE = 'disabled'  # 'disabled' | 'rotating' | 'waiting' - always visible to the user
+ICON_REF = None   # the pystray icon, set at startup - used for toasts from any thread
 
 # ----------------------------------------------------------------------------
 # Logging and small helpers
@@ -528,20 +530,54 @@ def update_title(icon, remaining=None):
 def on_change_now(icon, item):
     CHANGE_NOW_EVENT.set()
 
-def on_toggle_enabled(icon, item):
+def toggle_rotation():
+    # One shared code path for BOTH toggle sources: the tray menu item and
+    # the global Shift+F hotkey
     global ENABLED, CURRENT_IP, NEXT_CHANGE_TS, MODE
     ENABLED = not ENABLED
     save_settings()
     if ENABLED:
-        log('Rotation ENABLED from tray menu - Tor will restart and a fresh never-used IP will be picked.')
+        log('Rotation ENABLED - Tor will restart and a fresh never-used IP will be picked.')
         CURRENT_IP = None
         NEXT_CHANGE_TS = None
         MODE = 'rotating'
     else:
-        log('Rotation DISABLED from tray menu - switching to the default IP ...')
+        log('Rotation DISABLED - switching to the default IP ...')
         NEXT_CHANGE_TS = None
         MODE = 'disabled'
         write_status_file()
+    if ICON_REF is not None:
+        _notify(ICON_REF,
+                'Rotation ON - picking a fresh IP' if ENABLED else 'Rotation OFF - using your default IP',
+                'Auto IP Changer (Shift+F)')
+
+def on_toggle_enabled(icon, item):
+    toggle_rotation()
+
+# ---- global Shift+F hotkey: toggles rotation from anywhere in Windows ----
+HOTKEY_ID = 0xA1CF
+WM_HOTKEY = 0x0312
+MOD_SHIFT = 0x0004
+MOD_NOREPEAT = 0x4000
+VK_F = 0x46
+
+def hotkey_thread():
+    if not ctypes.windll.user32.RegisterHotKey(None, HOTKEY_ID, MOD_SHIFT | MOD_NOREPEAT, VK_F):
+        log('WARNING: could not register the Shift+F hotkey (already in use by another program).')
+        return
+    log('Global hotkey Shift+F registered - press it anytime to toggle rotation on/off.')
+    msg = wintypes.MSG()
+    user32 = ctypes.windll.user32
+    while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+        if msg.message == WM_HOTKEY and msg.wParam == HOTKEY_ID:
+            try:
+                toggle_rotation()
+            except Exception as e:
+                log('Hotkey toggle error: ' + str(e))
+    try:
+        user32.UnregisterHotKey(None, HOTKEY_ID)
+    except Exception:
+        pass
 
 def make_interval_action(minutes):
     def action(icon, item):
@@ -564,6 +600,10 @@ def on_quit(icon, item):
     threading.Thread(target=_shutdown, args=(icon,), daemon=True).start()
 
 def _shutdown(icon):
+    try:
+        ctypes.windll.user32.UnregisterHotKey(None, HOTKEY_ID)
+    except Exception:
+        pass
     stop_tor_gracefully()
     log('Bye.')
     icon.stop()
@@ -660,7 +700,10 @@ def worker(icon):
             except OSError:
                 pass
             write_status_file()
-            time.sleep(15)
+            # sleep that ends the instant Shift+F (or the menu) enables rotation
+            end_wait = time.time() + 15
+            while time.time() < end_wait and not STOP_EVENT.is_set() and not ENABLED:
+                time.sleep(1)
             continue
         TOR_STOPPED_FOR_DISABLE = False
         MODE = 'rotating'
@@ -754,8 +797,11 @@ def main():
     def setup(ic):
         # A custom setup handler replaces pystray's default one, which is what
         # normally makes the icon visible - so show it explicitly, then work
+        global ICON_REF
+        ICON_REF = ic
         ic.visible = True
         threading.Thread(target=worker, args=(ic,), daemon=True).start()
+        threading.Thread(target=hotkey_thread, daemon=True).start()
 
     icon.run(setup=setup)
 

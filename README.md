@@ -28,6 +28,7 @@
   Auto IP Changer - IP 185.220.101.15 - next change in 12:34
   ```
 - **Tells you everything**: toast notifications on every IP change, `current_ip.txt` always holds the current IP, and `ip_log.txt` keeps a timestamped history of every rotation.
+- **Global hotkey Shift+F** ⌨️: press it anywhere in Windows to toggle rotation on/off instantly — press once to start + enable (fresh never-used IP), press again to disable (back to your default IP). A toast confirms every toggle.
 - **Always starts disabled** 🛑: every launch begins safely on your **default IP** (Tor not running), no matter what the settings say — rotation only runs after you explicitly click *Enable IP rotation* in the tray menu.
 - **One-click Disable** 🛑: right-click → *Disable (use my default IP)* stops rotation, shuts Tor down, and shows your **default public IP** in the tooltip, tray menu and `current_ip.txt` for as long as it's off. *Enable IP rotation* brings everything back with a fresh never-used IP.
 - **Fails fast, self-heals**: short timeouts everywhere, verifies Tor's actual control-port replies, kills and restarts Tor if it stops working, retries failed cycles within seconds — the main loop cannot die.
@@ -51,6 +52,7 @@ Grab **`AutoIpChanger.exe`** from the [**Releases**](https://github.com/Michaelu
    - **Right-click → Disable (use my default IP)** → pause rotation; the tray shows your default IP until you re-enable
    - **Right-click → Change IP now** → immediate rotation
    - **Right-click → Interval** → pick 1 / 5 / 10 / 15 / 30 / 45 / 60 / 90 / 120 minutes
+   - **Shift+F** (anywhere) → toggle rotation on/off
    - **Right-click → Open log folder / Quit**
 
 3. **Build your own exe** (optional, see below) or use the console launcher the installer provides.
