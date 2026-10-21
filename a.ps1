@@ -171,6 +171,30 @@ if (-not (Test-Path $TorExePath)) {
 Remove-Item -Path $TorTar -Force
 
 # ------------------------------------------------------------------------------
+# STEP 2b: SYSTEM VPN ENGINE - DOWNLOAD + INSTALL SING-BOX (v1.4.0)
+# ------------------------------------------------------------------------------
+# The tray app's system VPN feature (v1.4.0) drives a TUN adapter through
+# sing-box.exe. Without it the app runs but logs an error on every enable.
+$SbVersion = "1.14.3"
+$SbZipUrl  = "https://github.com/SagerNet/sing-box/releases/download/v$SbVersion/sing-box-$SbVersion-windows-amd64.zip"
+$SbZip     = Join-Path $InstallDir "sing-box.zip"
+$SbDir     = Join-Path $InstallDir "vpn"
+Write-Host "Downloading sing-box v$SbVersion (system VPN engine)..."
+Invoke-WebRequest -Uri $SbZipUrl -OutFile $SbZip -UseBasicParsing
+New-Item -ItemType Directory -Path $SbDir -Force | Out-Null
+& $TarExe -xf $SbZip -C $InstallDir
+if ($LASTEXITCODE -ne 0) {
+    throw "tar.exe sing-box extraction failed with exit code $LASTEXITCODE"
+}
+Move-Item -Path (Join-Path $InstallDir "sing-box-$SbVersion-windows-amd64\sing-box.exe") `
+          -Destination (Join-Path $SbDir "sing-box.exe") -Force
+Remove-Item -Path (Join-Path $InstallDir "sing-box-$SbVersion-windows-amd64") -Recurse -Force
+Remove-Item -Path $SbZip -Force
+if (-not (Test-Path (Join-Path $SbDir "sing-box.exe"))) {
+    throw "sing-box.exe was not found at: $SbDir\sing-box.exe"
+}
+
+# ------------------------------------------------------------------------------
 # STEP 3: CREATE ASCII-ENCODED TOR CONFIGURATION (torrc)
 # ------------------------------------------------------------------------------
 # Sanitize path for Tor configuration format
