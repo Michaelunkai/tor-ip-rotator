@@ -123,7 +123,7 @@ New-Item -ItemType Directory -Path $StateDir -Force | Out-Null
 # STEP 2: DOWNLOAD AND EXTRACT PORTABLE TOR EXPERT BUNDLE
 # ------------------------------------------------------------------------------
 # Download URL for official Windows 64-bit Tor Expert Bundle
-$TorZipUrl = "https://archive.torproject.org/tor-package-archive/torbrowser/13.5.6/tor-expert-bundle-windows-x86_64-13.5.6.tar.gz"
+$TorZipUrl = "https://dist.torproject.org/torbrowser/16.0.4/tor-expert-bundle-windows-x86_64-16.0.4.tar.gz"
 $TorTarGz  = Join-Path $InstallDir "tor.tar.gz"
 $TorTar    = Join-Path $InstallDir "tor.tar"
 

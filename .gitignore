@@ -16,3 +16,4 @@ runtime/
 tor/
 *-data/
 build/
+.buildvenv/

@@ -39,6 +39,8 @@ import urllib.error
 from datetime import datetime as _dt
 import threading
 import time
+import base64
+import random
 from datetime import datetime
 
 import pystray
@@ -74,7 +76,7 @@ DNS_PORT = 9053          # Tor DNSPort (UDP) - system DNS resolved through Tor
 VPN_PAUSE_GRACE = 20     # seconds of dead Tor before the VPN pauses to direct
 CREATE_NO_WINDOW = 0x08000000
 
-APP_VERSION = '1.4.0'
+APP_VERSION = '1.6.0'
 
 CONTROL_HOST, CONTROL_PORT = '127.0.0.1', 9051
 SOCKS_HOST, SOCKS_PORT = '127.0.0.1', 9050
@@ -152,6 +154,48 @@ OPENCODE_EXCEEDED_RE = re.compile(r'exceeded|FreeTier|free tier', re.I)
 OPENCODE_LOG_STATE = {'size': 0}
 OPENCODE_LAST_AUTO_ROTATE = 0
 
+# Exit-country selection (v1.5.0): '' = any country, else a 2-letter code
+EXIT_COUNTRY = ''
+PINNED_IP = None          # exit IP the system is currently locked to (== the IP shown)
+NEED_POLICY = False       # a fresh tor.exe needs the exit policy re-applied
+EXIT_GEN = 0              # bumped on every country change: aborts any rotation in flight
+FORCE_NOW = False         # user changed country: switch immediately, skip the stream-drain wait
+LAST_GOOD_COUNTRY = ''    # last country that really produced a working exit
+STABLE = False            # True = hold one best exit forever (no rotation)
+RELAY_POOL = {'ts': 0, 'relays': []}   # cached exit relays: ip, fp, bw, flags, cc
+IP_CC = {}                # exit IP -> country code (Tor's own GeoIP)
+MENU_MIN_EXITS = 2        # countries with fewer live exits cannot rotate, so they are not listed
+COUNTRY_EXITS = {}        # code -> number of live exit relays (from Tor itself)
+COUNTRIES_FILE = os.path.join(DATA_DIR, 'exit_countries.json')
+COUNTRY_NAMES = {
+    'ae': 'United Arab Emirates', 'al': 'Albania', 'am': 'Armenia', 'ar': 'Argentina', 'at': 'Austria',
+    'au': 'Australia', 'az': 'Azerbaijan', 'ba': 'Bosnia and Herzegovina', 'bd': 'Bangladesh', 'be': 'Belgium',
+    'bg': 'Bulgaria', 'br': 'Brazil', 'by': 'Belarus', 'ca': 'Canada', 'ch': 'Switzerland', 'cl': 'Chile',
+    'cn': 'China', 'co': 'Colombia', 'cr': 'Costa Rica', 'cy': 'Cyprus', 'cz': 'Czechia', 'de': 'Germany',
+    'dk': 'Denmark', 'ec': 'Ecuador', 'ee': 'Estonia', 'eg': 'Egypt', 'es': 'Spain', 'fi': 'Finland',
+    'fr': 'France', 'gb': 'United Kingdom', 'ge': 'Georgia', 'gr': 'Greece', 'hk': 'Hong Kong', 'hr': 'Croatia',
+    'hu': 'Hungary', 'id': 'Indonesia', 'ie': 'Ireland', 'il': 'Israel', 'in': 'India', 'ir': 'Iran',
+    'is': 'Iceland', 'it': 'Italy', 'jp': 'Japan', 'ke': 'Kenya', 'kg': 'Kyrgyzstan', 'kr': 'South Korea',
+    'kz': 'Kazakhstan', 'lt': 'Lithuania', 'lu': 'Luxembourg', 'lv': 'Latvia', 'md': 'Moldova', 'mk': 'North Macedonia',
+    'mx': 'Mexico', 'my': 'Malaysia', 'ng': 'Nigeria', 'nl': 'Netherlands', 'no': 'Norway', 'nz': 'New Zealand',
+    'pa': 'Panama', 'pe': 'Peru', 'ph': 'Philippines', 'pk': 'Pakistan', 'pl': 'Poland', 'pt': 'Portugal',
+    'ro': 'Romania', 'rs': 'Serbia', 'ru': 'Russia', 'sa': 'Saudi Arabia', 'se': 'Sweden', 'sg': 'Singapore',
+    'si': 'Slovenia', 'sk': 'Slovakia', 'th': 'Thailand', 'tr': 'Turkey', 'tw': 'Taiwan', 'ua': 'Ukraine',
+    'us': 'United States', 'uy': 'Uruguay', 'uz': 'Uzbekistan', 've': 'Venezuela', 'vn': 'Vietnam', 'za': 'South Africa',
+    'mt': 'Malta', 'me': 'Montenegro', 'lk': 'Sri Lanka', 'np': 'Nepal', 'ma': 'Morocco', 'tn': 'Tunisia',
+    'gh': 'Ghana', 'do': 'Dominican Republic', 'gt': 'Guatemala', 'bo': 'Bolivia', 'py': 'Paraguay',
+    'li': 'Liechtenstein', 'mc': 'Monaco', 'im': 'Isle of Man', 'je': 'Jersey', 'gi': 'Gibraltar',
+    'fo': 'Faroe Islands', 'gl': 'Greenland', 'mo': 'Macao', 'kh': 'Cambodia', 'mn': 'Mongolia',
+    'pr': 'Puerto Rico', 'jm': 'Jamaica', 'tt': 'Trinidad and Tobago', 'lb': 'Lebanon', 'jo': 'Jordan',
+    'qa': 'Qatar', 'kw': 'Kuwait', 'bh': 'Bahrain', 'om': 'Oman', 'iq': 'Iraq', 'dz': 'Algeria', 'sn': 'Senegal',
+    'mu': 'Mauritius', 'sc': 'Seychelles', 'zm': 'Zambia', 'tz': 'Tanzania', 'ug': 'Uganda', 'af': 'Afghanistan',
+}
+FAVORITE_COUNTRIES = ['us', 'gb', 'de', 'nl', 'fr', 'ca', 'se', 'ch', 'jp', 'au']
+# shown until Tor has told us which countries really have exit relays
+DEFAULT_COUNTRY_CODES = ['us', 'gb', 'de', 'nl', 'fr', 'ca', 'se', 'ch', 'jp', 'au', 'at', 'be', 'bg', 'cz',
+                         'dk', 'es', 'fi', 'hk', 'hu', 'ie', 'is', 'it', 'lt', 'lu', 'lv', 'md', 'no', 'pl',
+                         'pt', 'ro', 'rs', 'ru', 'sg', 'sk', 'ua', 'br', 'in', 'il', 'kr', 'tw']
+
 # ----------------------------------------------------------------------------
 # Logging and small helpers
 # ----------------------------------------------------------------------------
@@ -187,10 +231,13 @@ def load_settings():
         return {'interval_minutes': max(1, int(s.get('interval_minutes', 30))),
                 'enabled': bool(s.get('enabled', True)),
                 'vpn_enabled': bool(s.get('vpn_enabled', False)),
-                'vpn_scope': 'only' if s.get('vpn_scope') == 'only' else 'all'}
+                'vpn_scope': 'only' if s.get('vpn_scope') == 'only' else 'all',
+                'stable': bool(s.get('stable', False)),
+                'exit_country': (str(s.get('exit_country') or '').strip().lower()[:2]
+                                 if re.fullmatch(r'[A-Za-z]{2}', str(s.get('exit_country') or '').strip()) else '')}
     except Exception:
         return {'interval_minutes': 30, 'enabled': True,
-                'vpn_enabled': False, 'vpn_scope': 'all'}
+                'vpn_enabled': False, 'vpn_scope': 'all', 'exit_country': '', 'stable': False}
 
 def save_settings():
     try:
@@ -198,7 +245,9 @@ def save_settings():
             json.dump({'interval_minutes': int(INTERVAL_MIN),
                        'enabled': bool(ENABLED),
                        'vpn_enabled': bool(VPN_ENABLED),
-                       'vpn_scope': VPN_SCOPE}, f)
+                       'vpn_scope': VPN_SCOPE,
+                       'exit_country': EXIT_COUNTRY,
+                       'stable': bool(STABLE)}, f)
         return True
     except OSError as e:
         log('WARNING: could not save settings: ' + str(e))
@@ -475,6 +524,14 @@ def ensure_dns_torrc():
         needed.append('DNSPort 127.0.0.1:' + str(DNS_PORT))
     if 'AutomapHostsOnResolve' not in text:
         needed.append('AutomapHostsOnResolve 1')
+    # Country selection needs Tor's GeoIP databases; without these lines Tor
+    # looks in %APPDATA%\tor, finds nothing and builds 0% of exit paths.
+    geo4 = os.path.join(TOR_DIR, 'data', 'geoip').replace(chr(92), '/')
+    geo6 = os.path.join(TOR_DIR, 'data', 'geoip6').replace(chr(92), '/')
+    if 'GeoIPFile' not in text and os.path.isfile(geo4):
+        needed.append('GeoIPFile ' + geo4)
+    if 'GeoIPv6File' not in text and os.path.isfile(geo6):
+        needed.append('GeoIPv6File ' + geo6)
     if needed:
         try:
             with open(TORRC, 'w', newline='\n') as f:
@@ -753,7 +810,13 @@ def vpn_up():
         sync_guard_routes()
         if not vpn_write_config():
             raise RuntimeError('config validation failed')
+        if not VPN_ENABLED:
+            raise RuntimeError('switched OFF while the VPN was starting - aborting cleanly')
         vpn_start_tunnel()
+        if not VPN_ENABLED:
+            log('Switched OFF while the tunnel was coming up - tearing it down again.')
+            vpn_down(False)
+            return False
         VPN_STATE = 'on'
         log('SYSTEM VPN ON: all apps now exit through Tor (' + PHYS_GW + ' physical gateway, ' +
             str(len(GUARD_ROUTES)) + ' guard route(s) pinned). Speed is Tor-speed while on.')
@@ -899,7 +962,7 @@ def vpn_watchdog():
     #  - tor dead for > VPN_PAUSE_GRACE -> pause (direct, full speed)
     #  - guard endpoints re-synced every 5 s
     #  - every 2 min: system IP must still equal the Tor exit IP
-    global VPN_FAIL_TICKS, VPN_LAST_VERIFY
+    global VPN_FAIL_TICKS, VPN_LAST_VERIFY, VPN_VERIFY_FAILS
     while not STOP_EVENT.is_set():
         time.sleep(5)
         if STOP_EVENT.is_set():
@@ -942,12 +1005,15 @@ def vpn_watchdog():
                             VPN_VERIFY_FAILS = 0
                             log('LEAK DETECTED: the system is exiting via the real IP ' + str(REAL_IP) +
                                 ' - restarting the tunnel immediately.')
+                            unpin_exit('leak check failed')
                             vpn_restart_tunnel('traffic leaked to the real IP')
                         else:
                             log('WARNING: direct system check is not on Tor (saw ' + str(sys_ip) +
                                 '; attempt ' + str(VPN_VERIFY_FAILS) + '/2).')
                             if VPN_VERIFY_FAILS >= 2:
                                 VPN_VERIFY_FAILS = 0
+                                unpin_exit('system traffic stopped riding Tor')
+                                CHANGE_NOW_EVENT.set()
                                 vpn_restart_tunnel('system traffic stopped riding Tor')
         except Exception as e:
             log('watchdog error (recovered): ' + str(e))
@@ -984,6 +1050,17 @@ def process_commands():
                 parts = cmd.split(None, 3)
                 if len(parts) == 3 and parts[1].lower() in ('add', 'remove'):
                     add_remove_app(parts[0].lower(), parts[2], remove=(parts[1].lower() == 'remove'))
+            elif low.startswith('stable'):
+                arg = low.split(None, 1)[1].strip() if ' ' in low else 'on'
+                if arg in ('off', 'no', 'rotate'):
+                    set_stable(False)
+                else:
+                    if len(arg) == 2 and arg.isalpha() and arg not in ('on',):
+                        set_exit_country(arg)
+                    set_stable(True)
+            elif low.startswith('country'):
+                arg = low.split(None, 1)[1].strip() if ' ' in low else 'any'
+                set_exit_country('' if arg in ('any', 'all', 'none', '') else arg)
             elif low == 'status':
                 write_status_file()
             else:
@@ -1074,6 +1151,418 @@ def control_command(cmd, timeout=8):
     finally:
         s.close()
 
+def _ctl_reply(f):
+    # Reads ONE complete control-port reply (handles 250+ data blocks)
+    lines = []
+    in_data = False
+    while True:
+        raw = f.readline()
+        if not raw:
+            raise RuntimeError('control port closed')
+        ln = raw.decode('utf-8', 'replace').rstrip('\r\n')
+        if in_data:
+            if ln == '.':
+                in_data = False
+            else:
+                lines.append(ln[1:] if ln.startswith('..') else ln)
+            continue
+        if len(ln) >= 4 and ln[3] == '+':
+            in_data = True
+            lines.append(ln)
+            continue
+        lines.append(ln)
+        if len(ln) >= 4 and ln[3] == ' ':
+            return lines
+
+def control_session(cmds, timeout=25):
+    # One authenticated connection, many pipelined commands, full replies
+    s = socket.create_connection((CONTROL_HOST, CONTROL_PORT), timeout=timeout)
+    try:
+        s.settimeout(timeout)
+        f = s.makefile('rb')
+        s.sendall(b'AUTHENTICATE ""\r\n')
+        r = _ctl_reply(f)
+        if not r[-1].startswith('250'):
+            raise RuntimeError('Tor rejected AUTHENTICATE: ' + r[-1])
+        s.sendall(''.join(c + '\r\n' for c in cmds).encode())
+        return [_ctl_reply(f) for _ in cmds]
+    finally:
+        s.close()
+
+_IPV4_RE = re.compile(r'^\d{1,3}(?:\.\d{1,3}){3}$')
+
+def tor_exit_relays_ex():
+    # Every running, non-bad exit: {ip, fp, bw, flags}
+    rep = control_session(['GETINFO ns/all'], timeout=40)[0]
+    out = []
+    cur = None
+    for ln in rep:
+        if ln.startswith('r '):
+            t = ln.split()
+            cur = None
+            if len(t) >= 6:
+                ip = next((x for x in t[3:] if _IPV4_RE.match(x)), None)
+                try:
+                    fp = base64.b64decode(t[2] + '=' * (-len(t[2]) % 4)).hex().upper()
+                except Exception:
+                    fp = None
+                if ip and fp:
+                    cur = {'ip': ip, 'fp': fp, 'bw': 0, 'flags': []}
+        elif cur is not None and ln.startswith('s '):
+            cur['flags'] = ln.split()[1:]
+        elif cur is not None and ln.startswith('w '):
+            m = re.search(r'Bandwidth=(\d+)', ln)
+            cur['bw'] = int(m.group(1)) if m else 0
+            f = cur['flags']
+            if 'Exit' in f and 'Running' in f and 'Valid' in f and 'BadExit' not in f:
+                out.append(cur)
+            cur = None
+    return out
+
+def relay_pool(force=False):
+    # Cached for 5 minutes; country codes come from Tor's own GeoIP database
+    if (not force and RELAY_POOL['relays'] and time.time() - RELAY_POOL['ts'] < 300):
+        return RELAY_POOL['relays']
+    relays = tor_exit_relays_ex()
+    need = sorted({r['ip'] for r in relays if r['ip'] not in IP_CC})
+    if need:
+        replies = control_session(['GETINFO ip-to-country/' + ip for ip in need], timeout=60)
+        for ip, rp in zip(need, replies):
+            for ln in rp:
+                if ln.startswith('250-ip-to-country/') and '=' in ln:
+                    cc = ln.split('=', 1)[1].strip().lower()
+                    if re.fullmatch(r'[a-z]{2}', cc):
+                        IP_CC[ip] = cc
+    for r in relays:
+        r['cc'] = IP_CC.get(r['ip'])
+    RELAY_POOL['relays'] = relays
+    RELAY_POOL['ts'] = time.time()
+    return relays
+
+def pick_candidates(cc, n, best=False, allow_used=False):
+    # Never-used exit IPs in the chosen country, fastest-first (best) or
+    # bandwidth-weighted random (rotation)
+    pool = [r for r in relay_pool() if (not cc or r['cc'] == cc) and 'Fast' in r['flags']
+            and (allow_used or r['ip'] not in USED)]
+    seen = set()
+    uniq = []
+    for r in sorted(pool, key=lambda r: -r['bw']):
+        if r['ip'] not in seen:
+            seen.add(r['ip'])
+            uniq.append(r)
+    if not uniq:
+        return []
+    if best:
+        uniq.sort(key=lambda r: (('Stable' in r['flags']), r['bw']), reverse=True)
+        return uniq[:n]
+    top = uniq[:max(10, int(len(uniq) * 0.6))]
+    picked = []
+    weights = [max(1, r['bw']) for r in top]
+    pool2 = list(top)
+    while pool2 and len(picked) < n:
+        w = [max(1, r['bw']) for r in pool2]
+        r = random.choices(pool2, weights=w, k=1)[0]
+        picked.append(r)
+        pool2.remove(r)
+    return picked
+
+def pin_fp(r):
+    global PINNED_IP
+    control_command('SETCONF ExitNodes=$' + r['fp'] + ' StrictNodes=1')
+    PINNED_IP = r['ip']
+
+def geo_agrees(cc):
+    # Public GeoIP (what websites see) must agree that the exit is in the
+    # chosen country; if the service cannot be reached, trust Tor's GeoIP.
+    try:
+        data = json.loads(http_get_via_socks('https://ipwho.is/', timeout=6))
+        code = str(data.get('country_code') or '').lower()
+        return (not code) or code == cc
+    except Exception:
+        return True
+
+def fast_exit_check(max_s=10):
+    # The exit IP Tor is using right now, as fast as the first answer arrives
+    end = time.time() + max_s
+    while time.time() < end and not STOP_EVENT.is_set():
+        try:
+            ip = extract_ip(http_get_via_socks('https://check.torproject.org/api/ip', timeout=5))
+            if ip:
+                return ip
+        except Exception:
+            pass
+        time.sleep(0.7)
+    return None
+
+def _rotate_direct(gen):
+    # FAST PATH: choose a never-used exit relay ourselves and pin it. Tor
+    # builds a circuit to exactly that exit (3-8 s), the IP is unique by
+    # construction, the country is exact, and no NEWNYM cooldown applies.
+    global CURRENT_COUNTRY
+    cc = EXIT_COUNTRY
+    cands = pick_candidates(cc, 8)
+    reuse = False
+    if not cands and cc:
+        # a country with only a handful of exits cannot give endless fresh IPs:
+        # rather than leave the user outside that country, allow a reuse there
+        cands = [r for r in pick_candidates(cc, 8, allow_used=True) if r['ip'] != CURRENT_IP] or \
+                pick_candidates(cc, 1, allow_used=True)
+        reuse = bool(cands)
+        if reuse:
+            log('  fast rotate: every exit in ' + country_name(cc) + ' was used before - reusing one so you stay in that country')
+    if not cands:
+        log('  fast rotate: no never-used exit relay left' + (' in ' + country_name(cc) if cc else '') +
+            ' - falling back to NEWNYM rotation')
+        return None
+    for r in cands:
+        if STOP_EVENT.is_set() or not ENABLED or gen != EXIT_GEN:
+            return None
+        pin_fp(r)
+        ip = fast_exit_check(10)
+        if not ip:
+            log('  fast rotate: exit ' + r['ip'] + ' did not answer in 10 s - trying the next one')
+            continue
+        if ip in USED and not reuse:
+            log('  fast rotate: ' + ip + ' was used before - trying the next one')
+            continue
+        if cc and not geo_agrees(cc):
+            log('  fast rotate: exit ' + ip + ' is geolocated outside ' + country_name(cc) + ' by public GeoIP - trying the next one')
+            continue
+        if VPN_ENABLED and VPN_STATE == 'on':
+            try:
+                urllib.request.urlopen(OPENCODE_PROBE_URL, timeout=6)
+            except urllib.error.HTTPError:
+                pass
+            except Exception:
+                log('  fast rotate: exit ' + ip + ' is blocked by the provider edge - trying the next one')
+                continue
+        USED.add(ip)
+        save_history()
+        CURRENT_COUNTRY = country_name(IP_CC.get(ip) or r.get('cc'))
+        return ip
+    log('  fast rotate: none of ' + str(len(cands)) + ' candidates worked - falling back to NEWNYM rotation')
+    return None
+
+def _rotate_fast(icon):
+    gen = EXIT_GEN
+    try:
+        ip = _rotate_direct(gen)
+        if ip:
+            return ip
+    except Exception as e:
+        log('  fast rotate error (using NEWNYM fallback): ' + str(e))
+    if STOP_EVENT.is_set() or not ENABLED or gen != EXIT_GEN:
+        return None
+    return _rotate_until_new_inner(icon)
+
+def acquire_stable(gen):
+    # Best exit = Stable+Fast flags, highest bandwidth, then the lowest
+    # measured latency among the top candidates. Returns (ip, country) or (None, None)
+    global CURRENT_COUNTRY
+    cc = EXIT_COUNTRY
+    cands = pick_candidates(cc, 4, best=True) or pick_candidates(cc, 4, best=True, allow_used=True)
+    if not cands:
+        log('Stable: no usable exit relay' + (' in ' + country_name(cc) if cc else '') + ' right now.')
+        return None, None
+    best = None
+    for r in cands:
+        if STOP_EVENT.is_set() or not ENABLED or gen != EXIT_GEN or not STABLE:
+            return None, None
+        try:
+            pin_fp(r)
+        except Exception as e:
+            log('  stable: could not pin ' + r['ip'] + ': ' + str(e))
+            continue
+        ip = fast_exit_check(12)
+        if not ip:
+            log('  stable: candidate ' + r['ip'] + ' did not answer - skipping')
+            continue
+        if cc and not geo_agrees(cc):
+            log('  stable: candidate ' + ip + ' is geolocated outside ' + country_name(cc) + ' - skipping')
+            continue
+        t0 = time.time()
+        okc = 0
+        for _ in range(3):
+            try:
+                if extract_ip(http_get_via_socks('https://check.torproject.org/api/ip', timeout=6)):
+                    okc += 1
+            except Exception:
+                pass
+        lat = (time.time() - t0) / 3.0 if okc == 3 else 99.0
+        log('  stable: candidate ' + ip + ' (' + country_name(IP_CC.get(ip) or r.get('cc')) + ', ' +
+            str(r['bw']) + ' KB/s) latency ' + ('%.2f' % lat) + ' s')
+        if best is None or lat < best[0]:
+            best = (lat, r, ip)
+    if best is None:
+        return None, None
+    lat, r, ip = best
+    pin_fp(r)
+    if fast_exit_check(12) != ip:
+        return None, None
+    USED.add(ip)
+    save_history()
+    CURRENT_COUNTRY = country_name(IP_CC.get(ip) or r.get('cc'))
+    return ip, CURRENT_COUNTRY
+
+def handle_stable(icon):
+    # Hold ONE best exit until the user turns Stable off, changes country, or
+    # asks for a new one; replaces a dead exit by the next best automatically.
+    global CURRENT_IP, MODE, NEXT_CHANGE_TS
+    NEXT_CHANGE_TS = None
+    MODE = 'rotating'
+    update_title(icon)
+    ensure_tor()
+    gen = EXIT_GEN
+    CHANGE_NOW_EVENT.clear()
+    log('Stable mode: finding the best exit' + (' in ' + country_name(EXIT_COUNTRY) if EXIT_COUNTRY else ' worldwide') + ' ...')
+    ip, ctry = acquire_stable(gen)
+    if not ip:
+        if STABLE and ENABLED and gen == EXIT_GEN:
+            log('Stable: no exit could be locked - retrying in 10 s.')
+            interruptible_sleep(10)
+        return
+    CURRENT_IP = ip
+    MODE = 'stable'
+    update_title(icon)
+    write_status_file()
+    log('STABLE IP LOCKED: ' + ip + (' (' + ctry + ')' if ctry else '') +
+        ' - the best exit; it will NOT rotate until you turn Stable off or ask for a new one.')
+    _notify(icon, 'Stable IP: ' + ip + (' (' + ctry + ')' if ctry else ''), 'Stable IP locked (no rotation)')
+    verify_and_log_rotation(ip)
+    fails = 0
+    last = time.time()
+    while not STOP_EVENT.is_set() and ENABLED and STABLE and gen == EXIT_GEN:
+        if CHANGE_NOW_EVENT.is_set():
+            CHANGE_NOW_EVENT.clear()
+            log('Stable: picking a new best exit on request.')
+            return
+        time.sleep(2)
+        update_title(icon)
+        write_status_file()
+        write_current_file(CURRENT_IP)
+        if time.time() - last >= 30:
+            last = time.time()
+            seen = fast_exit_check(8)
+            if seen == ip:
+                fails = 0
+            else:
+                fails += 1
+                if fails >= 2:
+                    log('Stable: the locked exit stopped answering - choosing the next best one.')
+                    return
+
+def tor_exit_relays():
+    return [(r['ip'], r['fp']) for r in tor_exit_relays_ex()]
+
+def country_name(cc):
+    cc = (cc or '').lower()
+    return COUNTRY_NAMES.get(cc, cc.upper())
+
+def load_country_cache():
+    global COUNTRY_EXITS
+    try:
+        with open(COUNTRIES_FILE) as f:
+            data = json.load(f)
+        COUNTRY_EXITS = {str(k).lower(): int(v) for k, v in data.get('countries', {}).items() if int(v) > 0}
+    except Exception:
+        COUNTRY_EXITS = {}
+
+def refresh_exit_countries():
+    # Asks Tor which countries really have live exit relays right now
+    global COUNTRY_EXITS
+    try:
+        relays = relay_pool(True)
+        if not relays:
+            return
+        counts = {}
+        for r in relays:
+            cc = r.get('cc')
+            if cc:
+                counts[cc] = counts.get(cc, 0) + 1
+        if counts:
+            COUNTRY_EXITS = counts
+            with open(COUNTRIES_FILE, 'w') as f:
+                json.dump({'updated': int(time.time()), 'countries': counts}, f)
+            log('Exit countries refreshed from Tor: ' + str(len(counts)) + ' countries, ' +
+                str(len(relays)) + ' exit relays (US: ' + str(counts.get('us', 0)) + ').')
+            if ICON_REF is not None:
+                try:
+                    ICON_REF.update_menu()
+                except Exception:
+                    pass
+    except Exception as e:
+        log('exit-country refresh failed (will retry next Tor start): ' + str(e))
+
+def country_probe(max_s=30):
+    # Can Tor actually build a working circuit under the current exit policy?
+    end = time.time() + max_s
+    while time.time() < end and not STOP_EVENT.is_set():
+        try:
+            if extract_ip(http_get_via_socks('https://check.torproject.org/api/ip', timeout=8)):
+                return True
+        except Exception:
+            pass
+        time.sleep(2)
+    return False
+
+def fallback_country(reason):
+    # A country with no reachable exit must never leave the user without internet
+    global EXIT_COUNTRY
+    bad = EXIT_COUNTRY
+    EXIT_COUNTRY = LAST_GOOD_COUNTRY if LAST_GOOD_COUNTRY != bad else ''
+    save_settings()
+    log('ERROR: no working exit in ' + country_name(bad) + ' (' + reason + ') - going back to ' +
+        (country_name(EXIT_COUNTRY) if EXIT_COUNTRY else 'ANY country') + ' so the internet keeps working.')
+    _notify_safe('Exit country unavailable: ' + country_name(bad),
+                 'No reachable exit relay there right now - back to ' +
+                 (country_name(EXIT_COUNTRY) if EXIT_COUNTRY else 'any country') + '.')
+    try:
+        apply_exit_policy()
+    except Exception as e:
+        log('  could not reapply policy: ' + str(e))
+    refresh_tray_state()
+
+def exit_spec():
+    return ('{' + EXIT_COUNTRY + '}') if EXIT_COUNTRY else ''
+
+def apply_exit_policy():
+    # Applies the chosen exit country (or "any") - this also UNPINS any exit
+    global PINNED_IP
+    spec = exit_spec()
+    if spec:
+        control_command('SETCONF ExitNodes=' + spec + ' StrictNodes=1')
+    else:
+        control_command('SETCONF ExitNodes StrictNodes=0')
+    PINNED_IP = None
+
+def pin_exit_to_ip(ip):
+    # Lock the system onto exactly the exit that was verified, so the IP the
+    # user sees in the tray IS the IP every app exits from.
+    global PINNED_IP
+    try:
+        fps = []
+        for rip, fp in tor_exit_relays():
+            if rip == ip and fp not in fps:
+                fps.append(fp)
+        if not fps:
+            return False
+        control_command('SETCONF ExitNodes=' + ','.join('$' + f for f in fps[:8]) + ' StrictNodes=1')
+        PINNED_IP = ip
+        return True
+    except Exception as e:
+        log('  could not pin exit ' + str(ip) + ': ' + str(e))
+        return False
+
+def unpin_exit(reason=''):
+    global PINNED_IP
+    if PINNED_IP is None:
+        return
+    try:
+        apply_exit_policy()
+        log('Exit unpinned' + (' (' + reason + ')' if reason else '') + ' - Tor may pick any matching exit again.')
+    except Exception as e:
+        log('unpin failed: ' + str(e))
+
 def wait_for_bootstrap(timeout=60):
     # An open control port is not enough - streams only work once Tor is done
     deadline = time.time() + timeout
@@ -1112,13 +1601,14 @@ def stop_tor_gracefully():
 
 def ensure_tor():
     # Fail fast: if Tor is not fully working, kill it and try again fresh
-    global TOR_PROC
+    global TOR_PROC, NEED_POLICY
     if not tor_is_up():
         log('Tor is not responding; starting a fresh tor.exe ...')
         if not os.path.isfile(TOR_EXE):
             raise RuntimeError('tor.exe not found at ' + TOR_EXE +
                                ' - run a.ps1 (the installer) first')
         flags = 0x00000008 | 0x00000200  # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
+        NEED_POLICY = True
         TOR_PROC = subprocess.Popen([TOR_EXE, '-f', TORRC], cwd=TOR_DIR,
                                     creationflags=flags,
                                     stdout=subprocess.DEVNULL,
@@ -1134,6 +1624,16 @@ def ensure_tor():
     if not wait_for_bootstrap():
         kill_own_tor()
         raise RuntimeError('Tor did not finish bootstrapping within 60 seconds - killed it; will retry fresh')
+    if NEED_POLICY:
+        NEED_POLICY = False
+        try:
+            apply_exit_policy()
+            if EXIT_COUNTRY:
+                log('Exit country applied to the fresh Tor: ' + country_name(EXIT_COUNTRY) + ' (' + EXIT_COUNTRY.upper() + ').')
+        except Exception as e:
+            NEED_POLICY = True
+            log('could not apply the exit country yet: ' + str(e))
+        threading.Thread(target=refresh_exit_countries, daemon=True).start()
 
 def _recent_conn_count():
     # Live connection chatter in the last 8 s (clash API, TUN flows)
@@ -1203,18 +1703,49 @@ def opencode_log_watch():
             pass
 
 def rotate_until_new(icon):
+    global FORCE_NOW, LAST_GOOD_COUNTRY
+    ip = _rotate_fast(icon)
+    FORCE_NOW = False
+    if ip:
+        LAST_GOOD_COUNTRY = EXIT_COUNTRY
+    if ip and ENABLED and PINNED_IP != ip:
+        if pin_exit_to_ip(ip):
+            time.sleep(CIRCUIT_WAIT)
+            chk, _c = get_current_ip_country()
+            if chk == ip:
+                log('  exit locked: the system now exits from exactly ' + ip + ' until the next change.')
+            else:
+                log('  WARNING: pinned exit ' + ip + ' did not answer (saw ' + str(chk) + ') - unpinning.')
+                unpin_exit('pinned exit unreachable')
+                chk2, c2 = get_current_ip_country()
+                if chk2 and chk2 != ip:
+                    global CURRENT_COUNTRY
+                    USED.add(chk2)
+                    save_history()
+                    CURRENT_COUNTRY = c2
+                    ip = chk2
+        else:
+            log('  note: could not pin the exit relay; the shown IP may differ from what some sites see.')
+    return ip
+
+def _rotate_until_new_inner(icon):
     # Signal NEWNYM, then keep rotating until the exit IP is one that has
     # NEVER appeared in the history. Returns the fresh IP or None.
+    gen = EXIT_GEN
     for attempt in range(1, MAX_ATTEMPTS + 1):
-        if STOP_EVENT.is_set() or not ENABLED:
+        if STOP_EVENT.is_set() or not ENABLED or gen != EXIT_GEN:
             return None
         ensure_tor()
+        try:
+            apply_exit_policy()   # selected country (or any); also unpins the previous exit
+        except Exception as e:
+            log('  could not apply exit policy: ' + str(e))
         # DRAIN BEFORE ROTATE: NEWNYM tears down live circuits, which would
         # cut any in-flight stream (e.g. an open API socket). Wait for a
         # quiet moment first, at most 60 s, so the rotation happens between
         # streams instead of in the middle of one.
         waited = 0
-        while waited < 60 and not STOP_EVENT.is_set():
+        while waited < 6 and not STOP_EVENT.is_set() and not FORCE_NOW:
             try:
                 if _recent_conn_count() < 5:
                     break
@@ -1231,6 +1762,15 @@ def rotate_until_new(icon):
             time.sleep(10)
             continue
         time.sleep(CIRCUIT_WAIT)
+        if gen != EXIT_GEN:
+            return None
+        if EXIT_COUNTRY and attempt <= 2 and not country_probe(30):
+            if gen != EXIT_GEN:
+                return None
+            if attempt == 2 or EXIT_COUNTRY != LAST_GOOD_COUNTRY and COUNTRY_EXITS.get(EXIT_COUNTRY, 0) < 2:
+                fallback_country('no circuit could be built within 60 s')
+                gen = EXIT_GEN
+            continue
         ip, country = get_current_ip_country()
         if ip is None:
             log('  attempt ' + str(attempt) + ': could not read current IP; retrying')
@@ -1357,11 +1897,18 @@ def status_line(remaining=None):
     suffix = ''
     if VPN_ENABLED or VPN_STATE != 'off':
         suffix = ' | VPN: ' + vpn_state_text()
+    if EXIT_COUNTRY:
+        suffix += ' | exit: ' + EXIT_COUNTRY.upper()
     if MODE == 'disabled':
         t = '[MODE: DISABLED] system IP ' + (DEFAULT_IP or 'checking...')
         if DEFAULT_COUNTRY:
             t += ' (' + DEFAULT_COUNTRY + ')'
         return t + ' - rotation is OFF (enable it from the tray menu)' + suffix
+    if MODE == 'stable':
+        t = '[MODE: STABLE IP - no rotation] IP ' + (CURRENT_IP or 'checking...')
+        if CURRENT_COUNTRY:
+            t += ' (' + CURRENT_COUNTRY + ')'
+        return t + suffix
     if MODE == 'rotating':
         t = '[MODE: CHANGING IP NOW] previous IP ' + (CURRENT_IP or 'checking...')
         if CURRENT_COUNTRY:
@@ -1440,6 +1987,74 @@ def hotkey_thread():
     except Exception:
         pass
 
+def set_stable(on):
+    global STABLE, EXIT_GEN, FORCE_NOW
+    STABLE = bool(on)
+    EXIT_GEN += 1
+    FORCE_NOW = True
+    save_settings()
+    log('IP mode: ' + ('STABLE - one best IP held, no rotation' if STABLE else 'ROTATING - fresh IP every interval'))
+    refresh_tray_state()
+    write_status_file()
+    if ENABLED:
+        CHANGE_NOW_EVENT.set()
+
+def set_exit_country(cc):
+    global EXIT_COUNTRY
+    cc = (cc or '').strip().lower()
+    global EXIT_GEN, FORCE_NOW
+    EXIT_COUNTRY = cc if re.fullmatch(r'[a-z]{2}', cc) else ''
+    EXIT_GEN += 1
+    FORCE_NOW = True
+    save_settings()
+    if EXIT_COUNTRY:
+        log('Exit country set to ' + country_name(EXIT_COUNTRY) + ' (' + EXIT_COUNTRY.upper() + ') - every new IP will come from there.')
+    else:
+        log('Exit country set to ANY - fresh IPs come from every country.')
+    refresh_tray_state()
+    write_status_file()
+    if ENABLED:
+        CHANGE_NOW_EVENT.set()   # switch right now, do not wait for the timer
+
+def make_country_action(cc):
+    def action(icon, item):
+        set_exit_country(cc)
+    return action
+
+def make_country_checked(cc):
+    def checked(item):
+        return EXIT_COUNTRY == cc
+    return checked
+
+def _country_item(cc):
+    n = COUNTRY_EXITS.get(cc)
+    label = country_name(cc) + ((' - ' + str(n) + ' exits') if n else '')
+    return pystray.MenuItem(label, make_country_action(cc), radio=True, checked=make_country_checked(cc))
+
+def country_menu_items():
+    codes = (sorted(c for c, n in COUNTRY_EXITS.items() if n >= MENU_MIN_EXITS)
+             if COUNTRY_EXITS else list(DEFAULT_COUNTRY_CODES))
+    items = [pystray.MenuItem('Any country (random worldwide)', make_country_action(''),
+                              radio=True, checked=make_country_checked(''))]
+    items.append(pystray.Menu.SEPARATOR)
+    for cc in FAVORITE_COUNTRIES:
+        if cc in codes:
+            items.append(_country_item(cc))
+    rest = sorted([c for c in codes if c not in FAVORITE_COUNTRIES], key=lambda c: country_name(c))
+    if EXIT_COUNTRY and EXIT_COUNTRY not in codes:
+        rest = [EXIT_COUNTRY] + rest
+    if rest:
+        items.append(pystray.Menu.SEPARATOR)
+        step = 12
+        for i in range(0, len(rest), step):
+            chunk = rest[i:i + step]
+            label = country_name(chunk[0])[:3] + ' - ' + country_name(chunk[-1])[:3] + '  (' + str(len(chunk)) + ')'
+            items.append(pystray.MenuItem(label, pystray.Menu(*[_country_item(c) for c in chunk])))
+    return items
+
+def country_menu_label():
+    return 'Exit country: ' + (country_name(EXIT_COUNTRY) if EXIT_COUNTRY else 'Any (random)')
+
 def make_interval_action(minutes):
     def action(icon, item):
         set_interval(minutes)
@@ -1491,13 +2106,21 @@ def build_menu():
         pystray.MenuItem(lambda item: _status_text(), None, enabled=False),
         pystray.MenuItem(lambda item: _ip_text(), None, enabled=False),
         pystray.MenuItem(lambda item: _next_change_text(), None, enabled=False,
-                         visible=lambda item: ENABLED),
+                         visible=lambda item: ENABLED and not STABLE),
         pystray.Menu.SEPARATOR,
         pystray.MenuItem(lambda item: ('Turn OFF - back to full-speed default IP' if ENABLED
                                        else 'Turn ON - rotate IP, every app via Tor'),
                          on_toggle_enabled),
-        pystray.MenuItem('Change IP now', on_change_now, visible=lambda item: ENABLED),
-        pystray.MenuItem('Interval', pystray.Menu(*interval_items), visible=lambda item: ENABLED),
+        pystray.MenuItem(lambda item: ('Pick a new stable IP now' if STABLE else 'Change IP now'),
+                         on_change_now, visible=lambda item: ENABLED),
+        pystray.MenuItem('IP mode', pystray.Menu(
+            pystray.MenuItem('Rotate: fresh never-used IP every interval', lambda icon, item: set_stable(False),
+                             radio=True, checked=lambda item: not STABLE),
+            pystray.MenuItem('Stable: hold the BEST single IP, no rotation', lambda icon, item: set_stable(True),
+                             radio=True, checked=lambda item: STABLE),
+        )),
+        pystray.MenuItem('Interval', pystray.Menu(*interval_items), visible=lambda item: ENABLED and not STABLE),
+        pystray.MenuItem(lambda item: country_menu_label(), pystray.Menu(country_menu_items)),
         pystray.Menu.SEPARATOR,
         pystray.MenuItem('App routing', pystray.Menu(
             pystray.MenuItem('All apps via Tor; excluded apps are cut off',
@@ -1520,6 +2143,8 @@ def build_menu():
 def _status_text():
     if MODE == 'disabled':
         return 'Mode: DISABLED - using your default IP'
+    if MODE == 'stable':
+        return 'Mode: STABLE IP - holding the best exit, no rotation'
     if MODE == 'rotating':
         return 'Mode: CHANGING IP NOW - picking a fresh exit...'
     return 'Mode: ROTATING - fresh IP every ' + str(INTERVAL_MIN) + ' min'
@@ -1574,6 +2199,15 @@ def verify_and_log_rotation(new_ip):
     if not (VPN_ENABLED and VPN_STATE == 'on'):
         return
     sys_ip, is_tor = verify_system_ip()
+    for _retry in range(3):
+        # a connection opened just before the switch may still sit on the old
+        # circuit; re-check until the system really exits from the shown IP
+        if is_tor and sys_ip == new_ip:
+            break
+        time.sleep(3)
+        sys_ip, is_tor = verify_system_ip()
+    if is_tor and sys_ip and sys_ip != new_ip:
+        log('NOTE: system visible IP ' + str(sys_ip) + ' differs from the shown IP ' + str(new_ip) + ' (Tor circuit variance).')
     if is_tor:
         log('VERIFIED SYSTEM-WIDE: a direct (non-Tor) check confirms this machine '
             'exits via Tor' + (' (visible IP ' + str(sys_ip) + ')' if sys_ip else '') +
@@ -1595,6 +2229,9 @@ def worker(icon):
     settings = load_settings()
     INTERVAL_MIN = settings['interval_minutes']
     VPN_SCOPE = settings['vpn_scope']
+    global EXIT_COUNTRY, STABLE
+    EXIT_COUNTRY = settings.get('exit_country', '')
+    STABLE = bool(settings.get('stable', False))
     # SAFETY DEFAULT: every launch starts DISABLED, no matter what the
     # settings file says - rotation only runs after an explicit
     # "Enable IP rotation" click in the tray menu, so starting the exe
@@ -1639,6 +2276,15 @@ def worker(icon):
                 time.sleep(1)
             continue
         TOR_STOPPED_FOR_DISABLE = False
+        if STABLE:
+            try:
+                handle_stable(icon)
+            except Exception as e:
+                if not ENABLED:
+                    continue
+                log('ERROR in stable mode: ' + str(e) + ' - retrying in 10 seconds')
+                interruptible_sleep(10)
+            continue
         MODE = 'rotating'
         update_title(icon)
         cycle_start = time.time()
@@ -1663,12 +2309,16 @@ def worker(icon):
                     log('Startup IP ' + first + ' was used before; rotating now')
                 update_title(icon)
             old = CURRENT_IP
+            gen0 = EXIT_GEN
+            CHANGE_NOW_EVENT.clear()
             new_ip = rotate_until_new(icon)
             if new_ip:
                 CURRENT_IP = new_ip
                 NEXT_CHANGE_TS = target
                 MODE = 'waiting'
-                update_title(icon)
+                update_title(icon, max(0, target - time.time()))
+                write_status_file(max(0, target - time.time()))
+                write_current_file(CURRENT_IP)
                 log('IP CHANGED: ' + str(old) + ' -> ' + new_ip +
                     (' (' + CURRENT_COUNTRY + ')' if CURRENT_COUNTRY else '') +
                     '  [fresh IP #' + str(len(USED)) + ' in history]')
@@ -1678,6 +2328,8 @@ def worker(icon):
                 verify_and_log_rotation(new_ip)
             elif not ENABLED:
                 continue
+            elif EXIT_GEN != gen0:
+                continue   # country changed mid-rotation: restart at once with the new country
             else:
                 log('WARNING: no never-used IP obtained this cycle; keeping ' + str(old) +
                     ' - retrying in 45 seconds instead of waiting the full interval')
@@ -1725,6 +2377,7 @@ def _safe_hide(icon):
 def main():
     global USED
     USED = load_history()
+    load_country_cache()
     try:
         OPENCODE_LOG_STATE['size'] = os.path.getsize(OPENCODE_LOG)
     except OSError:

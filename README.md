@@ -52,6 +52,9 @@ Grab **`AutoIpChanger.exe`** from the [**Releases**](https://github.com/Michaelu
    - **Right-click → Disable (use my default IP)** → pause rotation; the tray shows your default IP until you re-enable
    - **Right-click → Change IP now** → immediate rotation
    - **Right-click → Interval** → pick 1 / 5 / 10 / 15 / 30 / 45 / 60 / 90 / 120 minutes
+   - **Right-click → Exit country** → choose *Any (random)* or a specific country (United States, Germany, Japan, ... every country Tor currently has live exit relays in, with the relay count). Every new IP then really comes from that country; the tray tooltip shows `exit: US`. Scriptable: write `country us` / `country any` into `command.txt`.
+   - **Right-click → IP mode** → *Rotate* (fresh never-used IP every interval, picked and locked in 3-10 s) or *Stable* (finds the **best** single exit - Stable+Fast flags, highest bandwidth, lowest measured latency - in the chosen country or worldwide, and **holds it without rotating** until you switch back; if it dies it is replaced by the next best). Scriptable: `stable on`, `stable de`, `stable off` in `command.txt`.
+   - The system always exits from **exactly the IP shown** in the tray (the verified exit relay is locked until the next change), and your real IP is never used while the VPN is on.
    - **Shift+F** (anywhere) → toggle rotation on/off
    - **Right-click → Open log folder / Quit**
 
